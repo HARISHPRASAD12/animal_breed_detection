@@ -62,17 +62,18 @@ intro.html("""
 """)
 
 with st.container(border=True, key="upload-panel"):
-    st.header("Add a cattle photo", anchor="upload-photo")
+    st.header("Add cattle photos", anchor="upload-photo")
     source_mode = st.segmented_control(
         "Photo source", ["Choose file", "Use camera"], default="Choose file",
         required=True, label_visibility="collapsed", width="stretch",
     )
     if source_mode == "Use camera":
-        uploaded = st.camera_input("Take a cattle photo")
+        capture = st.camera_input("Take a cattle photo")
+        uploads = [capture] if capture else []
         st.caption("Camera capture requires HTTPS or localhost and camera permission. You can also choose a saved photo.")
     else:
-        uploaded = st.file_uploader(
-            "Choose a photo", type=["jpg", "jpeg", "png", "webp"],
+        uploads = st.file_uploader(
+            "Choose one or more photos", accept_multiple_files=True, type=["jpg", "jpeg", "png", "webp"],
             label_visibility="collapsed",
         )
     with st.popover("Detection settings", icon=":material/tune:"):
@@ -81,30 +82,49 @@ with st.container(border=True, key="upload-panel"):
             help="Lower values may find more cattle and can also increase false detections.",
         )
 
-if uploaded is None:
-    st.stop()
-
-try:
-    image = read_photo(uploaded)
-except InvalidPhoto as error:
-    st.error(str(error))
+if not uploads:
     st.stop()
 
 if not MODEL_PATH.is_file():
-    st.error("The model file is missing. Follow the model setup instructions in the project README.")
+    st.error("The cattle detection model is missing.")
     st.stop()
 
-image_id = hashlib.sha256(uploaded.getbuffer()).hexdigest()
-detection_key = (image_id, threshold, MODEL_PATH.stat().st_mtime_ns)
-try:
-    if st.session_state.get("detection_key") != detection_key:
-        with st.spinner("Detecting cattle..."):
-            st.session_state.detections = load_detector().detect(image, threshold)
-        st.session_state.detection_key = detection_key
-    detections = st.session_state.detections
-except cv2.error:
-    st.error("The detector could not process this image. Verify the ONNX file against the checksum in the README.")
+scan_cache = st.session_state.setdefault("photo_scans", {})
+photo_reviews = st.session_state.setdefault("photo_reviews", {})
+photo_ids = [hashlib.sha256(file.getbuffer()).hexdigest() for file in uploads]
+active_ids = set(photo_ids)
+for cache in (scan_cache, photo_reviews):
+    for old_id in cache.keys() - active_ids:
+        del cache[old_id]
+
+version = (threshold, MODEL_PATH.stat().st_mtime_ns)
+valid = []
+with st.spinner("Checking cattle photos..."):
+    for index, (file, file_id) in enumerate(zip(uploads, photo_ids)):
+        try:
+            if file_id not in scan_cache or scan_cache[file_id][0] != version:
+                photo = read_photo(file)
+                boxes, soft = load_detector().detect_photo(photo, threshold)
+                scan_cache[file_id] = (version, boxes, soft)
+                del photo
+            valid.append(index)
+        except (InvalidPhoto, cv2.error) as error:
+            reason = str(error) if isinstance(error, InvalidPhoto) else "Image processing failed."
+            st.error(f"{file.name}: {reason}")
+
+if not valid:
     st.stop()
+
+def photo_label(index):
+    count = len(scan_cache[photo_ids[index]][1])
+    return f"{index + 1}. {uploads[index].name} ({count} detected)"
+
+index = st.selectbox("Photo to review", valid, format_func=photo_label) if len(valid) > 1 else valid[0]
+image_id = photo_ids[index]
+image = read_photo(uploads[index])
+_, detections, soft = scan_cache[image_id]
+if soft:
+    st.info("This photo has low detail. Breed and skin signs may be hard to judge. Use a closer, sharper photo to confirm the result.")
 
 if len(detections) > MAX_SCREENED_CATTLE:
     detections = sorted(detections, key=lambda detection: detection.score, reverse=True)[:MAX_SCREENED_CATTLE]
@@ -172,15 +192,12 @@ if detections:
                       "Lumpy skin screening": "Unavailable", "Lumpy class score (%)": None}
                      for _ in detections]
 
-    if st.session_state.get("review_image") != image_id:
-        st.session_state.review_image = image_id
-        st.session_state.health_reviews = {}
     selected = st.selectbox(
         "Animal to review", range(len(detections)), format_func=lambda index: f"Cattle {index + 1}",
         key=f"review-{image_id}-{len(detections)}",
     )
     box = detections[selected].box
-    reviews = st.session_state.health_reviews
+    reviews = photo_reviews.setdefault(image_id, {})
     photo_column, review_column = st.columns([1, 1.25], gap="medium")
     with photo_column:
         st.image(image.crop(box), width="stretch", alt=f"Cropped photo of cattle {selected + 1}")

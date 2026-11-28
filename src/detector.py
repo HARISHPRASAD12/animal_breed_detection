@@ -6,7 +6,7 @@ from threading import Lock
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 MODEL_PATH = Path(__file__).resolve().parents[1] / "models" / "object_detection_yolox_2022nov.onnx"
 INPUT_SIZE = 640
@@ -32,6 +32,21 @@ class CattleDetector:
             strides.append(np.full((x.size, 1), stride))
         self.grid = np.concatenate(grids)
         self.strides = np.concatenate(strides)
+
+    def detect_photo(self, image: Image.Image, threshold: float):
+        preview = image.copy()
+        preview.thumbnail((INPUT_SIZE, INPUT_SIZE))
+        gray = np.asarray(preview.convert("L"))
+        low_detail = cv2.Laplacian(gray, cv2.CV_32F).var() < 100
+        boxes = self.detect(image, threshold)
+        if low_detail and not boxes:
+            enhanced = preview.filter(ImageFilter.UnsharpMask(radius=2, percent=200, threshold=1))
+            scale = (image.width / preview.width, image.height / preview.height) * 2
+            boxes = [
+                Detection(tuple(round(value * factor) for value, factor in zip(item.box, scale)), item.score)
+                for item in self.detect(enhanced, threshold)
+            ]
+        return boxes, bool(low_detail)
 
     def detect(self, image: Image.Image, threshold: float = 0.35) -> list[Detection]:
         width, height = image.size
