@@ -6,7 +6,7 @@ from threading import Lock
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
 
 MODEL_PATH = Path(__file__).resolve().parents[1] / "models" / "object_detection_yolox_2022nov.onnx"
 INPUT_SIZE = 640
@@ -46,6 +46,20 @@ class CattleDetector:
                 Detection(tuple(round(value * factor) for value, factor in zip(item.box, scale)), item.score)
                 for item in self.detect(enhanced, threshold)
             ]
+        if not boxes:
+            # Give tightly cropped animals more space around their outline.
+            border = max(1, int(max(preview.size) * (0.60 if low_detail else 0.15)))
+            padded = ImageOps.expand(preview, border=border, fill=(114, 114, 114))
+            for item in self.detect(padded, threshold):
+                left, top, right, bottom = item.box
+                box = (
+                    max(0, round((left - border) * image.width / preview.width)),
+                    max(0, round((top - border) * image.height / preview.height)),
+                    min(image.width, round((right - border) * image.width / preview.width)),
+                    min(image.height, round((bottom - border) * image.height / preview.height)),
+                )
+                if box[0] < box[2] and box[1] < box[3]:
+                    boxes.append(Detection(box, item.score))
         return boxes, bool(low_detail)
 
     def detect(self, image: Image.Image, threshold: float = 0.35) -> list[Detection]:
